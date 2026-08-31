@@ -2,7 +2,6 @@ import os
 import json
 import asyncio
 import hashlib
-import datetime
 import re
 import pandas as pd
 import gspread
@@ -13,40 +12,18 @@ from openai import AsyncOpenAI
 openai_client = AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY", "YOUR_LOCAL_API_KEY"))
 
 # -------------------------------------------------------------
-# [사후 검증] 네이버 SEO 사후 검증 함수 (가이드미달 완전 박멸 버전)
-# -------------------------------------------------------------
-def validate_naver_title(title):
-    """네이버 쇼핑 상품명 가이드라인 만족 여부 검증"""
-    if not title:
-        return False
-    
-    # 1. 글자 수 가이드 (20자 ~ 45자)
-    if not (20 <= len(title) <= 45):
-        return False
-        
-    # ❌ [가이드 미달 주범 제거] 
-    # 문맥상 발생하는 단어 중복(ex: 파타야 시내 + 시암 파타야CC)을 
-    # 에러로 잡던 무지성 단어 중복 체크 로직을 완전히 삭제합니다.
-    
-    # 2. 금지 특수문자 및 진짜 악성 키워드만 필터링
-    # 원본명에 섞여 들어오는 등급명('세이브', '특가', '스탠다드')은 필터에서 완전히 제외합니다.
-    forbidden = ["★", "▼", "▲", "◆", "■", "♥", "대박", "신상품"]
-    if any(f_word in title for f_word in forbidden):
-        return False
-    return True
-
-# -------------------------------------------------------------
 # [프롬프트] 5옵션 생성 프롬프트기 (대괄호 쪼개짐 버그 방어 버전)
 # -------------------------------------------------------------
 def make_batch_prompt(data):
     airport = data.get('departure_airport', "없음")
+    clean_airport = airport.replace("[", "").replace("]", "").replace("출발", "").strip() if airport else ""
     
-    # 지시문 내 대괄호([]) 기호 오염을 막기 위해 순수 텍스트(ex: 대구출발)로 정제 후 문장 가이드를 줍니다.
-    if airport != "없음" and airport:
-        clean_airport = airport.replace("[", "").replace("]", "").strip()
-        departure_context = f"""- 지정 출발지: {clean_airport}
-(★필수 규칙: 생성하는 5개 상품명은 반드시 문장 맨 앞에 대괄호를 붙인 '[{clean_airport}]' 문구로 시작해야 합니다. 예를 들어 '[{clean_airport}] 방콕 패키지...' 형태로 완벽하게 결합하여 출력하되, 절대로 '{clean_airport} [출발]'과 같이 대괄호 위치를 쪼개거나 분리하여 띄어 쓰지 마십시오.)"""
+    if clean_airport and clean_airport != "없음":
+        formatted_airport = f"[{clean_airport}출발]"
+        departure_context = f"""- 지정 출발지: {formatted_airport}
+(★필수 규칙: 생성하는 5개 상품명은 반드시 문장 맨 앞에 대괄호를 붙인 '{formatted_airport}' 문구로 시작해야 합니다. 예를 들어 '{formatted_airport} 방콕 패키지...' 형태로 완벽하게 결합하여 출력하되, 절대로 '{clean_airport} [출발]'과 같이 대괄호 위치를 쪼개거나 분리하여 띄어 쓰지 마십시오.)"""
     else:
+        formatted_airport = ""
         departure_context = "- 지정 출발지: 없음\n(★주의: 상품명 맨 앞에 '기본출발', '전국출발' 같은 어떠한 출발 관련 문구도 절대 넣지 말고, 곧바로 '지역명'부터 시작할 것)"
 
     return f"""당신은 네이버 쇼핑 검색 최적화(SEO) 기준에 맞춰 여행 상품명을 정제하고 재창조하는 마케팅 자동화 전문가입니다.
@@ -64,7 +41,7 @@ def make_batch_prompt(data):
 1. 글자 수: 공백 포함 최소 25자 ~ 최대 42자 사이로 매끄럽게 구성하세요.
 2. 금지어 규칙: 원본명에 있는 '신상품', '세이브', '특가', '대박' 같은 수식어나 특수문자(★, # 등)는 절대 새로 만드는 상품명에 포함하지 마십시오.
 3. 출발지 배치 조건: 
-   - 지정 출발지가 존재할 경우: 반드시 상품명 맨 앞에 글자 분리 없이 결합된 대괄호 형태로 시작합니다. (예시: [{clean_airport if airport != "없음" else ""}] )
+   - 지정 출발지가 존재할 경우: 반드시 상품명 맨 앞에 글자 분리 없이 결합된 대괄호 형태로 시작합니다. (예시: {formatted_airport})
    - 지정 출발지가 '없음'일 경우: 무조건 곧바로 지역명/브랜드명으로 상품명을 시작합니다.
 4. 포맷: 문장이 아닌 명사형 키워드의 깔끔한 띄어쓰기 조합으로 구성한다.
 
@@ -78,7 +55,7 @@ def make_batch_prompt(data):
 }}"""
 
 # -------------------------------------------------------------
-# [초고속 핸들러] 실시간 비동기 병렬 호출 제어 엔진 (하드 가드 포함)
+# [초고속 핸들러] 실시간 비동기 병렬 호출 제어 엔진
 # -------------------------------------------------------------
 async def fetch_live_llm_title(p, semaphore, runtime_cache_check, llm_results):
     p_id = p["ID"]
@@ -102,36 +79,29 @@ async def fetch_live_llm_title(p, semaphore, runtime_cache_check, llm_results):
             res_json = json.loads(response.choices[0].message.content)
             options = [res_json.get(f"option_{i}", "").strip() for i in range(1, 6)]
             
-            # 💡 [★ 하드웨어 스크립트 가드 수리] 대구 [출발], [대구출발] 쪼개짐 현상 완전 방어 자동 보정기
             airport = p.get('departure_airport', "없음")
-            if airport != "없음" and airport:
-                clean_airport = airport.replace("[", "").replace("]", "").strip()  # ex) 대구출발
-                city_name = clean_airport.replace("출발", "").strip()  # ex) 대구
-                
+            clean_airport = airport.replace("[", "").replace("]", "").replace("출발", "").strip() if airport else ""
+            
+            if clean_airport and clean_airport != "없음":
+                valid_prefix = f"[{clean_airport}출발]"
                 fixed_options = []
                 for opt in options:
-                    # AI가 이미 완벽하게 [대구출발]로 시작했다면 통과
-                    if opt.startswith(airport):
+                    if opt.startswith(valid_prefix):
                         fixed_options.append(opt)
                     else:
-                        # 대구 [출발], [대구] 출발, 대구출발 등 AI가 망쳐놓은 모든 출발지 텍스트 패턴 강제 추출 및 제거
                         bad_patterns = [
-                            airport, clean_airport, f"{city_name} [출발]", f"[{city_name}] 출발", 
-                            f"[{city_name} 출발]", f"[{city_name}출발]", city_name, "출발"
+                            valid_prefix, f"[{clean_airport}]", f"{clean_airport}출발", clean_airport, 
+                            f"{clean_airport} [출발]", f"[{clean_airport}] 출발", f"[{clean_airport} 출발]", "출발"
                         ]
                         
                         clean_opt = opt
                         for pattern in bad_patterns:
                             clean_opt = clean_opt.replace(pattern, "")
                         
-                        # 특수문자나 찌꺼기 공백 다듬기
                         clean_opt = re.sub(r'^[ \t\s\[\]\-\/]+', '', clean_opt).strip()
-                        
-                        # 깔끔하게 정상 포맷인 [대구출발]을 맨 앞에 강제 결합
-                        fixed_options.append(f"{airport} {clean_opt}")
+                        fixed_options.append(f"{valid_prefix} {clean_opt}")
                 options = fixed_options
             
-            # 새롭게 정의된 완화 필터로 사후 검증 진행
             llm_results[p_id] = options
         except Exception as e:
             print(f"❌ 단일 상품 LLM 생성 오류 패스 ({orig_title}): {e}")
@@ -150,6 +120,7 @@ async def process_single_product_raw(item, target_region, target_airport, curren
         title_el = await main_info.query_selector(".item_title")
         full_title = (await title_el.inner_text()).strip() if title_el else "제목 없음"
 
+        # 출발공항 누락 시 역추적 매칭
         if target_airport == "없음" or not target_airport:
             if "[청주출발]" in full_title or "depCityCd=CJJ" in current_url:
                 target_airport = "[청주출발]"
@@ -164,7 +135,7 @@ async def process_single_product_raw(item, target_region, target_airport, curren
         price_raw = await price_el.inner_text() if price_el else "0"
         price = "".join(filter(str.isdigit, price_raw))
 
-        unique_str = f"{full_title}_{price}"
+        unique_str = f"{full_title}_{price}_{target_airport}"
         product_id = hashlib.md5(unique_str.encode()).hexdigest()[:8]
 
         if "#" in full_title:
@@ -249,17 +220,22 @@ async def run_crawler():
     all_rows = source_sheet.get_all_values()
     data_rows = all_rows[1:]
     
+    # 4개 열(URL, 모바일URL, 지역명, 출발공항) 기준 안전 패딩
     target_tasks = []
     for row in data_rows:
-        if len(row) >= 1:
-            url_clean = row[0].strip()  
-            if url_clean.startswith("http"):
-                target_tasks.append({
-                    "url": url_clean,
-                    "mobile_url": row[1].strip() if len(row) > 1 else "",
-                    "sheet_region": row[2].strip() if len(row) > 2 and row[2].strip() else "지역명 미상",
-                    "sheet_airport": row[3].strip() if len(row) > 3 and row[3].strip() else "없음"
-                })
+        if not row:
+            continue
+        
+        padded_row = row + [""] * (4 - len(row))
+        url_clean = padded_row[0].strip()
+        
+        if url_clean.startswith("http"):
+            target_tasks.append({
+                "url": url_clean,
+                "mobile_url": padded_row[1].strip(),
+                "sheet_region": padded_row[2].strip() if padded_row[2].strip() else "지역명 미상",
+                "sheet_airport": padded_row[3].strip() if padded_row[3].strip() else "없음"
+            })
                 
     print(f"✅ 총 {len(target_tasks)}개의 유효 타겟 상품 라인을 확보했습니다.")
 
@@ -270,11 +246,10 @@ async def run_crawler():
             pid = str(r.get("ID", "")).strip()
             if pid:
                 t_opts = [str(r.get(f"네이버_상품명_{i}", "")).strip() for i in range(1, 6)]
-                # 기존 캐시 중 미달마크가 있거나, AI 버그(대구 [출발] 등)가 포함된 행은 스킵하고 전량 재생성 대상으로 분류합니다.
                 if not any(t_opts) or any("[⚠️가이드미달]" in opt or " [출발]" in opt for opt in t_opts):
                     continue
                 existing_titles_dict[pid] = t_opts
-        print(f"✅ 정상 수집된 기존 상품 {len(existing_titles_dict)}개를 캐싱했습니다. (미달 본 및 포맷 오류 본 자동 리셋)")
+        print(f"✅ 정상 수집된 기존 상품 {len(existing_titles_dict)}개를 캐싱했습니다.")
     except Exception:
         print("⚠️ 기존 github2 캐시가 없거나 비어있습니다. 전수 조사로 진행합니다.")
 
