@@ -1,7 +1,6 @@
 name: Daily Hanatour Crawling (Batch v2)
 
 on:
-  schedule:
   workflow_dispatch:
 
 jobs:
